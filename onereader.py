@@ -14,18 +14,21 @@ from pathlib import Path
 from tkinter import colorchooser, filedialog, font, messagebox, simpledialog, ttk
 import webbrowser
 
+import customtkinter as ctk
+
 from online_sources import OnlineDocument, fetch_article, fetch_weather
 from document_readers import read_encoded_text, read_local_document
 
 APP_NAME = ""
 SETTINGS_FILE = Path.home() / ".onereader_settings.json"
 ONLINE_CACHE_FILE = Path.home() / ".onereader_online_cache.json"
-DEFAULT_TEXT = "右键打开 TXT；单击文字、空格或方向键继续；右下角可调整大小。"
+DEFAULT_TEXT = "右键打开 TXT；使用空格、方向键或滚轮继续；右下角可调整大小。"
 MIN_FONT_SIZE = 6
 MAX_FONT_SIZE = 80
 MIN_WINDOW_WIDTH = 180
 MIN_WINDOW_HEIGHT = 30
 SAVE_DELAY_MS = 800
+BACKGROUND_SAMPLE_INTERVAL_MS = 1_000
 UI_BG = "#f5f7fa"
 UI_CARD = "#ffffff"
 UI_CARD_HOVER = "#e5e7eb"
@@ -36,6 +39,21 @@ UI_ACCENT_DARK = "#0369a1"
 UI_DANGER = "#dc2626"
 UI_BORDER = "#d1d5db"
 UI_ON_ACCENT = "#ffffff"
+UI_DIALOG_BG = "#edf2f7"
+UI_SURFACE = "#ffffff"
+UI_SURFACE_MUTED = "#f8fafc"
+UI_BUTTON_FONT = ("Microsoft YaHei UI", 12, "bold")
+UI_BUTTON_HEIGHT = 40
+UI_BUTTON_WIDTH = 136
+READING_THEMES = {
+    "自定义": None,
+    "云雾浅色": ("#f8fafc", "#1e293b"),
+    "墨夜深色": ("#111827", "#e5e7eb"),
+    "护眼暖色": ("#f6f1e5", "#3f3a32"),
+}
+
+ctk.set_appearance_mode("light")
+ctk.set_default_color_theme("blue")
 
 
 @dataclass
@@ -56,11 +74,15 @@ class Settings:
     file_progress: dict[str, int] | None = None
     bookmarks: dict[str, list[int]] | None = None
     opacity: float = 1.0
+    font_opacity: float = 1.0
     inactive_opacity: float = 1.0
     disguise_text: str = ""
     font_family: str = "Microsoft YaHei UI"
+    reading_theme: str = "自定义"
+    text_padding: int = 25
     smart_breaks: bool = True
     auto_height: bool = False
+    auto_match_background: bool = False
     reading_list: list[dict[str, object]] | None = None
     reading_history: list[dict[str, object]] | None = None
     reading_stats: dict[str, dict[str, float | int]] | None = None
@@ -82,12 +104,16 @@ class OneReader(tk.Tk):
         self.idle_exit_job: str | None = None
         self.save_job: str | None = None
         self.pointer_check_job: str | None = None
+        self.pointer_watch_job: str | None = None
+        self.pointer_was_inside: bool | None = None
         self.quick_hidden = False
         self.stats_job: str | None = None
+        self.background_sample_job: str | None = None
         self.stats_last_tick = time.monotonic()
         self.stats_screen_key: tuple[str, int] | None = None
         self.stats_screen_counted = False
         self.current_screen_end = 0
+        self.window_width = 900
         self.settings.file_progress = self.settings.file_progress or {}
         self.settings.bookmarks = self.settings.bookmarks or {}
         self.settings.online_progress = self.settings.online_progress or {}
@@ -98,7 +124,7 @@ class OneReader(tk.Tk):
         self.title("")
         self.overrideredirect(True)
         self.minsize(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
-        self.geometry(self.settings.geometry)
+        self.restore_window_geometry()
         self.configure(bg=self.settings.background)
         self.attributes("-topmost", self.settings.always_on_top)
         self.attributes("-alpha", self.settings.opacity)
@@ -113,17 +139,19 @@ class OneReader(tk.Tk):
         self.schedule_auto()
         self.schedule_idle_exit()
         self.schedule_stats_tick()
+        self.schedule_background_sampling()
+        self.schedule_pointer_watch()
 
     def build_ui(self) -> None:
         self.container = tk.Frame(self, bd=0, highlightthickness=0)
         self.container.pack(fill="both", expand=True)
 
         self.text = tk.Label(
-            self.container, anchor="w", justify="left", padx=18, pady=0,
+            # 左上角 24px 拖动区覆盖在内容之上，为其预留额外空间。
+            self.container, anchor="w", justify="left", padx=self.settings.text_padding, pady=0,
             font=self.reader_font, cursor="hand2"
         )
         self.text.pack(fill="both", expand=True)
-        self.text.bind("<Button-1>", lambda _event: self.next_item())
 
         self.resize_grip = tk.Label(
             self.container, text="", anchor="se", cursor="size_nw_se",
@@ -141,23 +169,28 @@ class OneReader(tk.Tk):
         self.drag_handle.bind("<ButtonPress-1>", self.start_move)
         self.drag_handle.bind("<B1-Motion>", self.move_window)
 
-        menu = tk.Menu(self, tearoff=False)
+        menu = tk.Menu(self, tearoff=False, font=("Microsoft YaHei UI", 9),
+                   activebackground=UI_ACCENT, activeforeground=UI_ON_ACCENT)
+        menu.add_command(label="下一屏", command=self.next_item, accelerator="→ / 空格")
+        menu.add_command(label="上一屏", command=self.previous_item, accelerator="←")
+        menu.add_separator()
         menu.add_command(label="打开文档…", command=self.open_txt, accelerator="Ctrl+O")
         menu.add_command(label="打开网页正文…", command=self.open_web_article, accelerator="Ctrl+U")
         menu.add_command(label="查看天气…", command=self.open_weather, accelerator="Ctrl+W")
+        menu.add_separator()
         menu.add_command(label="阅读列表…", command=self.show_reading_list, accelerator="Ctrl+L")
         menu.add_command(label="历史记录…", command=self.show_reading_history, accelerator="Ctrl+H")
         menu.add_command(label="阅读统计…", command=self.show_reading_stats, accelerator="Ctrl+T")
-        menu.add_command(label="上一屏", command=self.previous_item, accelerator="←")
-        menu.add_command(label="下一屏", command=self.next_item, accelerator="→ / 空格")
         menu.add_command(label="搜索…", command=self.search_text, accelerator="Ctrl+F")
         menu.add_command(label="添加书签", command=self.add_bookmark, accelerator="Ctrl+B")
         menu.add_command(label="书签列表…", command=self.show_bookmarks)
         menu.add_separator()
         menu.add_command(label="显示设置…", command=self.show_settings, accelerator="Ctrl+,")
         menu.add_command(label="窗口置顶", command=self.toggle_topmost)
+        self.topmost_menu_index = menu.index("end")
         menu.add_separator()
         menu.add_command(label="退出", command=self.close)
+        menu.configure(postcommand=self.refresh_menu)
         self.menu = menu
 
     def bind_events(self) -> None:
@@ -177,8 +210,6 @@ class OneReader(tk.Tk):
         self.bind("<MouseWheel>", self.on_mouse_wheel)
         self.bind("<Escape>", lambda _event: self.close())
         self.bind("<Button-3>", self.show_menu)
-        self.bind("<Enter>", self.restore_reader)
-        self.bind("<Leave>", self.queue_url_display)
         self.bind("<Configure>", self.on_resize)
         self.bind("<Control-ButtonPress-1>", self.start_move)
         self.bind("<Control-B1-Motion>", self.move_window)
@@ -190,6 +221,26 @@ class OneReader(tk.Tk):
             return Settings(**allowed)
         except (OSError, ValueError, TypeError):
             return Settings()
+
+    def restore_window_geometry(self) -> None:
+        """恢复上次窗口大小与位置，并避免窗口完全落在屏幕之外。"""
+        geometry = self.settings.geometry
+        match = re.fullmatch(r"(\d+)x(\d+)(?:([+-]\d+)([+-]\d+))?", geometry)
+        if not match:
+            self.window_width = 900
+            self.geometry("900x92")
+            return
+        width = max(MIN_WINDOW_WIDTH, int(match.group(1)))
+        height = max(MIN_WINDOW_HEIGHT, int(match.group(2)))
+        self.window_width = width
+        if match.group(3) is None:
+            self.geometry(f"{width}x{height}")
+            return
+        x, y = int(match.group(3)), int(match.group(4))
+        screen_width, screen_height = self.winfo_screenwidth(), self.winfo_screenheight()
+        x = min(max(-width + 40, x), screen_width - 40)
+        y = min(max(0, y), screen_height - 40)
+        self.geometry(f"{width}x{height}+{x}+{y}")
 
     def save_settings(self) -> None:
         self.settings.geometry = self.geometry()
@@ -255,13 +306,25 @@ class OneReader(tk.Tk):
 
     def apply_style(self) -> None:
         self.reader_font.configure(family=self.settings.font_family, size=self.settings.font_size)
-        self.attributes("-alpha", self.settings.opacity)
+        self.text.configure(padx=self.settings.text_padding)
+        if self.quick_hidden:
+            self.attributes("-alpha", 0.02)
+        elif self.showing_url:
+            self.attributes("-alpha", self.settings.inactive_opacity)
+        else:
+            self.attributes("-alpha", self.settings.opacity)
         for widget in (self, self.container, self.text, self.resize_grip, self.drag_handle):
             widget.configure(bg=self.settings.background)
-        self.text.configure(fg=self.settings.foreground)
+        self.text.configure(
+            fg=self.blend_colors(
+                self.settings.background, self.settings.foreground, self.settings.font_opacity
+            )
+        )
         self.resize_grip.configure(fg=self.mix_color(self.settings.foreground, 0.38))
         self.drag_handle.configure(fg=self.settings.background)
-        self.after_idle(self.show_item)
+        # 背景自动变化时保留当前鼠标状态；否则会在鼠标仍位于框外时
+        # 强制恢复阅读文字，而轮询器因 inside 状态未变化不会再次触发隐藏。
+        self.after_idle(self.show_url if self.showing_url else self.show_item)
 
     @staticmethod
     def mix_color(value: str, ratio: float) -> str:
@@ -272,41 +335,58 @@ class OneReader(tk.Tk):
         except ValueError:
             return "#d1d5db"
 
-    def modern_dialog(self, title: str, subtitle: str, geometry: str, modal: bool = False) -> tuple[tk.Toplevel, tk.Frame]:
-        dialog = tk.Toplevel(self)
+    @staticmethod
+    def blend_colors(background: str, foreground: str, opacity: float) -> str:
+        """将文字颜色按其独立透明度混合到填充色中。"""
+        try:
+            opacity = max(0.1, min(1.0, opacity))
+            bg = tuple(int(background[index:index + 2], 16) for index in (1, 3, 5))
+            fg = tuple(int(foreground[index:index + 2], 16) for index in (1, 3, 5))
+            return "#" + "".join(
+                f"{round(base + (text - base) * opacity):02x}"
+                for base, text in zip(bg, fg)
+            )
+        except ValueError:
+            return foreground
+
+    def modern_dialog(self, title: str, subtitle: str, geometry: str,
+                      modal: bool = False) -> tuple[ctk.CTkToplevel, ctk.CTkFrame]:
+        """创建现代化二级窗口；主阅读框仍保持原生 Tkinter 的隐蔽式外观。"""
+        dialog = ctk.CTkToplevel(self, fg_color=UI_DIALOG_BG)
         dialog.title(title)
         dialog.geometry(geometry)
         dialog.minsize(440, 280)
-        dialog.configure(bg=UI_BG)
         dialog.transient(self)
         if modal:
             dialog.grab_set()
-        header = tk.Frame(dialog, bg=UI_BG, padx=24, pady=18)
-        header.pack(fill="x")
-        tk.Label(header, text=title, bg=UI_BG, fg=UI_TEXT, anchor="w",
-                 font=("Microsoft YaHei UI", 17, "bold")).pack(fill="x")
-        tk.Label(header, text=subtitle, bg=UI_BG, fg=UI_MUTED, anchor="w",
-                 font=("Microsoft YaHei UI", 9)).pack(fill="x", pady=(4, 0))
-        body = tk.Frame(dialog, bg=UI_BG, padx=24, pady=0)
-        body.pack(fill="both", expand=True, pady=(0, 22))
+        header = ctk.CTkFrame(dialog, fg_color="transparent")
+        header.pack(fill="x", padx=28, pady=(24, 14))
+        ctk.CTkLabel(header, text=title, text_color=UI_TEXT, anchor="w",
+                     font=("Microsoft YaHei UI", 20, "bold")).pack(fill="x")
+        ctk.CTkLabel(header, text=subtitle, text_color=UI_MUTED, anchor="w",
+                     font=("Microsoft YaHei UI", 12)).pack(fill="x", pady=(5, 0))
+        body = ctk.CTkFrame(dialog, fg_color=UI_SURFACE, corner_radius=16)
+        body.pack(fill="both", expand=True, padx=28, pady=(0, 26))
         return dialog, body
 
     @staticmethod
     def modern_button(parent: tk.Misc, text: str, command: object, primary: bool = False,
-                      danger: bool = False) -> tk.Button:
+                      danger: bool = False) -> ctk.CTkButton:
         background = UI_DANGER if danger else (UI_ACCENT_DARK if primary else UI_CARD)
-        active = "#dc2626" if danger else ("#0369a1" if primary else UI_CARD_HOVER)
         foreground = UI_ON_ACCENT if primary or danger else UI_TEXT
-        return tk.Button(parent, text=text, command=command, bg=background, fg=foreground,
-                         activebackground=active, activeforeground=foreground, relief="solid",
-                         bd=1, highlightthickness=0, padx=16, pady=8, cursor="hand2",
-                         font=("Microsoft YaHei UI", 9))
+        hover = "#b91c1c" if danger else ("#075985" if primary else UI_CARD_HOVER)
+        return ctk.CTkButton(parent, text=text, command=command, fg_color=background,
+                             hover_color=hover, text_color=foreground, corner_radius=9,
+                             border_width=0 if primary or danger else 1,
+                             border_color=UI_BORDER, width=UI_BUTTON_WIDTH,
+                             height=UI_BUTTON_HEIGHT, cursor="hand2",
+                             font=UI_BUTTON_FONT)
 
     def modern_listbox(self, parent: tk.Misc) -> tk.Listbox:
-        return tk.Listbox(parent, bg=UI_CARD, fg=UI_TEXT, selectbackground=UI_ACCENT_DARK,
-                          selectforeground=UI_ON_ACCENT, relief="flat", bd=0, highlightthickness=1,
-                          highlightbackground=UI_BORDER, activestyle="none",
-                          font=(self.settings.font_family, 10))
+        return tk.Listbox(parent, bg=UI_SURFACE_MUTED, fg=UI_TEXT, selectbackground=UI_ACCENT_DARK,
+                          selectforeground=UI_ON_ACCENT, relief="flat", bd=0, highlightthickness=0,
+                          activestyle="none", font=(self.settings.font_family, 12),
+                          selectborderwidth=0)
 
     @staticmethod
     def screen_pixel(x: int, y: int) -> str:
@@ -325,18 +405,44 @@ class OneReader(tk.Tk):
         return "#111111" if (red * 299 + green * 587 + blue * 114) / 1000 > 145 else "#f5f5f5"
 
     def sample_under_window(self, callback: object) -> None:
-        """暂时隐藏阅读器，读取其中心下方桌面/应用的颜色。"""
+        """读取窗口中心位置正下方的像素颜色。"""
         x = self.winfo_rootx() + self.winfo_width() // 2
-        y = self.winfo_rooty() + self.winfo_height() // 2
-        self.withdraw()
+        y = min(self.winfo_screenheight() - 1, self.winfo_rooty() + self.winfo_height() + 1)
+        callback(self.screen_pixel(x, y))  # type: ignore[operator]
 
-        def capture() -> None:
-            color = self.screen_pixel(x, y)
-            self.deiconify()
-            self.lift()
-            callback(color)  # type: ignore[operator]
+    def sample_adjacent_background(self) -> str:
+        """读取窗口中心位置正下方的颜色，不隐藏窗口以避免闪烁。"""
+        left, top = self.winfo_rootx(), self.winfo_rooty()
+        width, height = self.winfo_width(), self.winfo_height()
+        screen_width, screen_height = self.winfo_screenwidth(), self.winfo_screenheight()
+        y = min(screen_height - 1, top + height + 1)
+        if y <= top + height - 1:
+            # 窗口贴住屏幕底部时，无法取得正下方像素，才回退到正上方。
+            y = max(0, top - 2)
+        x = min(screen_width - 1, max(0, left + width // 2))
+        return self.screen_pixel(x, y)
 
-        self.after(180, capture)
+    def schedule_background_sampling(self) -> None:
+        """低频匹配窗口下层颜色，避免持续取样带来闪烁或无谓唤醒。"""
+        if self.background_sample_job:
+            self.after_cancel(self.background_sample_job)
+            self.background_sample_job = None
+        if self.settings.auto_match_background:
+            self.background_sample_job = self.after(
+                BACKGROUND_SAMPLE_INTERVAL_MS, self.update_background_from_underlying
+            )
+
+    def update_background_from_underlying(self) -> None:
+        self.background_sample_job = None
+        # 自动模式读取窗口中心正下方像素，避免为取样而隐藏窗口造成闪烁。
+        if self.grab_current() is None and self.winfo_viewable():
+            color = self.sample_adjacent_background()
+            if color != self.settings.background:
+                self.settings.background = color
+                self.settings.foreground = self.contrasting_text(color)
+                self.apply_style()
+                self.queue_save()
+        self.schedule_background_sampling()
 
     def pick_screen_color(self, dialog: tk.Toplevel, callback: object) -> None:
         """隐藏应用并显示透明取色层，用户点击任意位置完成取色。"""
@@ -496,7 +602,7 @@ class OneReader(tk.Tk):
         if not self.content:
             return
         self.update_idletasks()
-        available = max(60, self.text.winfo_width() - 42)
+        available = max(60, self.text.winfo_width() - self.settings.text_padding * 2 + 8)
         end = self.fit_end(self.position, available)
         if end == self.position:
             end += 1
@@ -505,12 +611,18 @@ class OneReader(tk.Tk):
         if screen_key != self.stats_screen_key:
             self.stats_screen_key = screen_key
             self.stats_screen_counted = False
-        self.text.configure(text=self.content[self.position:end], fg=self.settings.foreground, cursor="hand2")
-        self.text.bind("<Button-1>", lambda _event: self.next_item())
+        self.text.unbind("<Button-1>")
+        self.text.configure(
+            text=self.content[self.position:end],
+            fg=self.blend_colors(
+                self.settings.background, self.settings.foreground, self.settings.font_opacity
+            ),
+            cursor="arrow",
+        )
         if self.settings.auto_height:
             height = max(MIN_WINDOW_HEIGHT, self.reader_font.metrics("linespace"))
             if self.winfo_height() != height:
-                self.geometry(f"{self.winfo_width()}x{height}")
+                self.geometry(f"{self.window_width}x{height}")
 
     def next_item(self) -> None:
         self.advance(manual=True)
@@ -540,7 +652,7 @@ class OneReader(tk.Tk):
         if self.position == 0:
             self.schedule_idle_exit()
             return
-        available = max(60, self.text.winfo_width() - 42)
+        available = max(60, self.text.winfo_width() - self.settings.text_padding * 2 + 8)
         start = self.position - 1
         while start > 0 and self.reader_font.measure(self.content[start:self.position]) <= available:
             start -= 1
@@ -550,7 +662,7 @@ class OneReader(tk.Tk):
         self.schedule_idle_exit()
 
     def current_end(self) -> int:
-        available = max(60, self.text.winfo_width() - 42)
+        available = max(60, self.text.winfo_width() - self.settings.text_padding * 2 + 8)
         return self.fit_end(self.position, available)
 
     def fit_end(self, start: int, available: int) -> int:
@@ -577,6 +689,27 @@ class OneReader(tk.Tk):
                        and self.winfo_rooty() <= y < self.winfo_rooty() + self.winfo_height())
         if outside:
             self.show_url()
+
+    def schedule_pointer_watch(self) -> None:
+        """轮询鼠标是否位于显示框内，避免子控件吞掉 Enter/Leave 事件。"""
+        if self.pointer_watch_job:
+            self.after_cancel(self.pointer_watch_job)
+        self.pointer_watch_job = self.after(100, self.watch_pointer_location)
+
+    def watch_pointer_location(self) -> None:
+        self.pointer_watch_job = None
+        if self.quick_hidden or self.state() != "normal":
+            self.pointer_was_inside = False
+        else:
+            x, y = self.winfo_pointerxy()
+            inside = (self.winfo_rootx() <= x < self.winfo_rootx() + self.winfo_width()
+                      and self.winfo_rooty() <= y < self.winfo_rooty() + self.winfo_height())
+            if inside and self.pointer_was_inside is not True:
+                self.restore_reader()
+            elif not inside and self.pointer_was_inside is not False:
+                self.show_url()
+            self.pointer_was_inside = inside
+        self.schedule_pointer_watch()
 
     def current_source_id(self) -> str:
         if self.source_path:
@@ -616,18 +749,27 @@ class OneReader(tk.Tk):
         if self.showing_url:
             self.showing_url = False
             self.attributes("-alpha", self.settings.opacity)
+            self.text.unbind("<Button-1>")
             self.show_item()
 
     def show_url(self) -> None:
         self.pointer_leave_job = None
         disguise = self.settings.disguise_text.strip() or self.settings.url.strip()
-        if not disguise:
-            return
         self.showing_url = True
         self.attributes("-alpha", self.settings.inactive_opacity)
-        self.text.configure(text=disguise, fg="#60a5fa", cursor="hand2")
+        if not disguise:
+            self.text.unbind("<Button-1>")
+            self.text.configure(text="", cursor="arrow")
+            return
+        self.text.configure(
+            text=disguise,
+            fg=self.blend_colors(self.settings.background, "#60a5fa", self.settings.font_opacity),
+            cursor="hand2" if not self.settings.disguise_text.strip() else "arrow",
+        )
         if not self.settings.disguise_text.strip():
             self.text.bind("<Button-1>", self.open_url)
+        else:
+            self.text.unbind("<Button-1>")
 
     def open_url(self, _event: tk.Event | None = None) -> None:
         url = self.settings.url.strip()
@@ -668,9 +810,9 @@ class OneReader(tk.Tk):
         if not positions:
             messagebox.showinfo("书签", "当前文件没有书签。", parent=self)
             return
-        dialog, body = self.modern_dialog("书签", "双击书签可快速回到保存的位置", "560x380")
+        dialog, body = self.modern_dialog("书签", "双击书签可快速回到保存的位置", "560x440")
         listbox = self.modern_listbox(body)
-        listbox.pack(fill="both", expand=True)
+        listbox.pack(fill="both", expand=True, padx=16, pady=(16, 0))
         for position in positions:
             excerpt = self.content[position:position + 35]
             listbox.insert("end", f"{position}: {excerpt}")
@@ -685,14 +827,14 @@ class OneReader(tk.Tk):
                 dialog.destroy()
 
         listbox.bind("<Double-Button-1>", jump)
-        actions = tk.Frame(body, bg=UI_BG)
-        actions.pack(fill="x", pady=(14, 0))
+        actions = ctk.CTkFrame(body, fg_color="transparent")
+        actions.pack(fill="x", padx=16, pady=16)
         self.modern_button(actions, "跳转到书签", jump, primary=True).pack(side="right")
 
     def show_reading_list(self) -> None:
         dialog, body = self.modern_dialog("阅读列表", "继续阅读收藏的本地文档、网页和天气内容", "720x460")
         listbox = self.modern_listbox(body)
-        listbox.pack(fill="both", expand=True)
+        listbox.pack(fill="both", expand=True, padx=16, pady=(16, 0))
 
         def refresh() -> None:
             listbox.delete(0, "end")
@@ -719,8 +861,8 @@ class OneReader(tk.Tk):
                 self.queue_save()
                 refresh()
 
-        controls = tk.Frame(body, bg=UI_BG)
-        controls.pack(fill="x", pady=(14, 0))
+        controls = ctk.CTkFrame(body, fg_color="transparent")
+        controls.pack(fill="x", padx=16, pady=16)
         self.modern_button(controls, "继续阅读", open_selected, primary=True).pack(side="right")
         self.modern_button(controls, "从列表移除", remove_selected, danger=True).pack(side="right", padx=8)
         listbox.bind("<Double-Button-1>", open_selected)
@@ -729,7 +871,7 @@ class OneReader(tk.Tk):
     def show_reading_history(self) -> None:
         dialog, body = self.modern_dialog("阅读历史", "最近 200 次打开记录与实时阅读进度", "760x480")
         listbox = self.modern_listbox(body)
-        listbox.pack(fill="both", expand=True)
+        listbox.pack(fill="both", expand=True, padx=16, pady=(16, 0))
 
         def refresh() -> None:
             listbox.delete(0, "end")
@@ -749,8 +891,8 @@ class OneReader(tk.Tk):
             self.queue_save()
             refresh()
 
-        controls = tk.Frame(body, bg=UI_BG)
-        controls.pack(fill="x", pady=(14, 0))
+        controls = ctk.CTkFrame(body, fg_color="transparent")
+        controls.pack(fill="x", padx=16, pady=16)
         self.modern_button(controls, "重新打开", open_selected, primary=True).pack(side="right")
         self.modern_button(controls, "清空历史", clear_history, danger=True).pack(side="right", padx=8)
         listbox.bind("<Double-Button-1>", open_selected)
@@ -849,7 +991,7 @@ class OneReader(tk.Tk):
         style.configure("Stats.TNotebook", background=UI_BG, borderwidth=0)
         style.configure("Stats.TNotebook.Tab", padding=(22, 10), font=("Microsoft YaHei UI", 10))
         notebook = ttk.Notebook(body, style="Stats.TNotebook")
-        notebook.pack(fill="both", expand=True)
+        notebook.pack(fill="both", expand=True, padx=16, pady=(16, 0))
 
         overview = tk.Frame(notebook, bg=UI_CARD, padx=16, pady=16)
         notebook.add(overview, text="统计概览")
@@ -892,7 +1034,8 @@ class OneReader(tk.Tk):
         mode_select.bind("<<ComboboxSelected>>", refresh_chart)
         refresh_chart()
         tk.Label(body, text="概览显示当前周期与历史总计；趋势图可切换每日、每周或每月统计。",
-                 fg=UI_MUTED, bg=UI_BG, anchor="w", font=("Microsoft YaHei UI", 9)).pack(fill="x", pady=(10, 0))
+                 fg=UI_MUTED, bg=UI_SURFACE, anchor="w", font=("Microsoft YaHei UI", 9)).pack(
+                     fill="x", padx=16, pady=(10, 16))
 
     def open_library_item(self, item: dict[str, object]) -> None:
         source, kind = str(item.get("source", "")), str(item.get("kind", ""))
@@ -927,18 +1070,25 @@ class OneReader(tk.Tk):
         self.menu.tk_popup(event.x_root, event.y_root)
 
     def on_resize(self, event: tk.Event) -> None:
-        if event.widget is self and not self.showing_url:
-            self.after_idle(self.show_item)
+        if event.widget is self:
+            if event.width >= MIN_WINDOW_WIDTH:
+                self.window_width = event.width
+            self.queue_save()
+            if not self.showing_url:
+                self.after_idle(self.show_item)
 
     def start_resize(self, event: tk.Event) -> None:
         self.resize_origin = (event.x_root, event.y_root, self.winfo_width(), self.winfo_height())
 
     def resize_window(self, event: tk.Event) -> None:
         x, y, width, height = self.resize_origin
+        new_width = max(MIN_WINDOW_WIDTH, width + event.x_root - x)
+        self.window_width = new_width
         self.geometry(
-            f"{max(MIN_WINDOW_WIDTH, width + event.x_root - x)}x"
+            f"{new_width}x"
             f"{max(MIN_WINDOW_HEIGHT, height + event.y_root - y)}"
         )
+        self.queue_save()
 
     def on_mouse_wheel(self, event: tk.Event) -> None:
         self.previous_item() if event.delta > 0 else self.next_item()
@@ -963,10 +1113,19 @@ class OneReader(tk.Tk):
         if abs(screen_h - (new_y + self.winfo_height())) < 15:
             new_y = screen_h - self.winfo_height()
         self.geometry(f"+{new_x}+{new_y}")
+        self.queue_save()
 
     def toggle_topmost(self) -> None:
         self.settings.always_on_top = not self.settings.always_on_top
         self.attributes("-topmost", self.settings.always_on_top)
+        self.queue_save()
+
+    def refresh_menu(self) -> None:
+        """在右键菜单展开前同步当前窗口状态。"""
+        self.menu.entryconfigure(
+            self.topmost_menu_index,
+            label="✓ 窗口置顶" if self.settings.always_on_top else "窗口置顶",
+        )
 
     def schedule_auto(self) -> None:
         if self.auto_job:
@@ -989,40 +1148,45 @@ class OneReader(tk.Tk):
             self.schedule_auto()
 
     def show_settings(self) -> None:
-        dialog, body = self.modern_dialog("显示设置", "调整阅读外观、自动行为与隐蔽模式", "960x820", modal=True)
-        dialog.minsize(900, 720)
+        dialog, body = self.modern_dialog("显示设置", "调整阅读外观、自动行为与隐蔽模式", "960x880", modal=True)
+        dialog.minsize(900, 780)
         dialog.resizable(True, True)
-        buttons = tk.Frame(body, bg=UI_BG)
-        buttons.pack(fill="x", side="bottom", pady=(14, 0))
-        form = tk.Frame(body, bg=UI_CARD, padx=22, pady=18, highlightthickness=1, highlightbackground=UI_BORDER)
-        form.pack(fill="both", expand=True, side="top")
+        buttons = ctk.CTkFrame(body, fg_color="transparent")
+        buttons.pack(fill="x", side="bottom", padx=18, pady=18)
+        form = ctk.CTkFrame(body, fg_color=UI_SURFACE_MUTED, corner_radius=12)
+        form.pack(fill="both", expand=True, side="top", padx=18, pady=(18, 0))
+        form.configure(border_width=1, border_color=UI_BORDER)
         form.grid_columnconfigure(1, weight=1)
 
         bg_var = tk.StringVar(value=self.settings.background)
         fg_var = tk.StringVar(value=self.settings.foreground)
+        theme_var = tk.StringVar(value=self.settings.reading_theme)
         size_var = tk.IntVar(value=self.settings.font_size)
+        padding_var = tk.IntVar(value=self.settings.text_padding)
         url_var = tk.StringVar(value=self.settings.url)
         seconds_var = tk.IntVar(value=self.settings.auto_seconds)
         idle_exit_var = tk.IntVar(value=self.settings.idle_exit_seconds)
         font_var = tk.StringVar(value=self.settings.font_family)
         opacity_var = tk.DoubleVar(value=self.settings.opacity)
+        font_opacity_var = tk.DoubleVar(value=self.settings.font_opacity)
         inactive_opacity_var = tk.DoubleVar(value=self.settings.inactive_opacity)
         disguise_var = tk.StringVar(value=self.settings.disguise_text)
         smart_var = tk.BooleanVar(value=self.settings.smart_breaks)
         auto_height_var = tk.BooleanVar(value=self.settings.auto_height)
+        auto_match_background_var = tk.BooleanVar(value=self.settings.auto_match_background)
 
         def field_label(row: int, text: str) -> None:
-            tk.Label(form, text=text, bg=UI_CARD, fg=UI_TEXT, anchor="w",
-                     font=("Microsoft YaHei UI", 9)).grid(row=row, column=0, sticky="w", pady=7, padx=(0, 14))
+            tk.Label(form, text=text, bg=UI_SURFACE_MUTED, fg=UI_TEXT, anchor="w",
+                     font=("Microsoft YaHei UI", 11)).grid(row=row, column=0, sticky="w", pady=7, padx=(0, 14))
 
         def style_input(widget: tk.Widget) -> None:
             widget.configure(bg=UI_BG, fg=UI_TEXT, insertbackground=UI_TEXT, relief="flat",
                              bd=0, highlightthickness=1, highlightbackground=UI_BORDER,
-                             highlightcolor=UI_ACCENT, font=("Microsoft YaHei UI", 9))
+                             highlightcolor=UI_ACCENT, font=("Microsoft YaHei UI", 11))
 
         def section(row: int, title: str) -> None:
-            tk.Label(form, text=title, bg=UI_CARD, fg=UI_ACCENT, anchor="w",
-                     font=("Microsoft YaHei UI", 10, "bold")).grid(
+            tk.Label(form, text=title, bg=UI_SURFACE_MUTED, fg=UI_ACCENT, anchor="w",
+                     font=("Microsoft YaHei UI", 12, "bold")).grid(
                          row=row, column=0, columnspan=4, sticky="ew", pady=(12 if row else 0, 5))
 
         def color_row(row: int, title: str, variable: tk.StringVar) -> None:
@@ -1035,76 +1199,114 @@ class OneReader(tk.Tk):
                 if selected:
                     variable.set(selected)
                     preview.configure(bg=selected)
+                    theme_var.set("自定义")
             self.modern_button(form, "选择", choose).grid(row=row, column=2, padx=(8, 0), pady=4)
             if variable is bg_var:
                 def apply_sample(color: str) -> None:
                     variable.set(color)
                     preview.configure(bg=color)
                     fg_var.set(self.contrasting_text(color))
+                    theme_var.set("自定义")
 
-                actions = tk.Frame(form, bg=UI_CARD)
+                actions = ctk.CTkFrame(form, fg_color="transparent")
                 actions.grid(row=row, column=3, sticky="w", padx=(14, 0))
                 self.modern_button(actions, "屏幕取色", lambda: self.pick_screen_color(dialog, apply_sample)).pack(side="left")
                 self.modern_button(actions, "匹配下层", lambda: self.sample_under_window(apply_sample)).pack(side="left", padx=4)
 
+        def apply_theme(_value: str | None = None) -> None:
+            colors = READING_THEMES.get(theme_var.get())
+            if colors:
+                bg_var.set(colors[0])
+                fg_var.set(colors[1])
+                for child in form.grid_slaves(row=2, column=1):
+                    child.configure(bg=colors[0])
+                for child in form.grid_slaves(row=3, column=1):
+                    child.configure(bg=colors[1])
+
         section(0, "外观")
-        color_row(1, "显示框颜色", bg_var)
-        color_row(2, "文字颜色", fg_var)
-        field_label(3, "文字大小")
+        field_label(1, "阅读主题")
+        theme_input = ctk.CTkOptionMenu(form, variable=theme_var, values=list(READING_THEMES),
+                                         command=apply_theme, fg_color=UI_ACCENT,
+                                         button_color=UI_ACCENT_DARK, button_hover_color="#075985",
+                                         text_color=UI_ON_ACCENT, height=38,
+                                         font=("Microsoft YaHei UI", 12))
+        theme_input.grid(row=1, column=1, columnspan=3, sticky="ew", pady=7)
+        color_row(2, "显示框颜色", bg_var)
+        color_row(3, "文字颜色", fg_var)
+        field_label(4, "文字大小")
         size_input = tk.Spinbox(form, from_=MIN_FONT_SIZE, to=MAX_FONT_SIZE, textvariable=size_var, width=12)
-        style_input(size_input); size_input.grid(row=3, column=1, sticky="ew", pady=7)
-        field_label(4, "字体")
+        style_input(size_input); size_input.grid(row=4, column=1, sticky="ew", pady=7)
+        field_label(5, "字体")
         available_fonts = sorted(set(font.families(self)), key=str.casefold)
         font_input = ttk.Combobox(form, textvariable=font_var, values=available_fonts, state="readonly",
-                      font=("Microsoft YaHei UI", 9))
-        font_input.grid(row=4, column=1, columnspan=3, sticky="ew", pady=7)
+                      font=("Microsoft YaHei UI", 11))
+        font_input.grid(row=5, column=1, columnspan=3, sticky="ew", pady=7)
+        field_label(6, "内容左右留白")
+        padding_input = ctk.CTkSlider(form, from_=16, to=56, number_of_steps=10,
+                                      variable=padding_var, button_color=UI_ACCENT,
+                                      button_hover_color=UI_ACCENT_DARK, progress_color=UI_ACCENT)
+        padding_input.grid(row=6, column=1, columnspan=2, sticky="ew", pady=7)
+        padding_value = ctk.CTkLabel(form, textvariable=padding_var, text_color=UI_MUTED,
+                                     width=42, font=("Microsoft YaHei UI", 11))
+        padding_value.grid(row=6, column=3, sticky="w")
 
-        section(5, "阅读行为")
+        section(7, "阅读行为")
         input_specs = [
-            (6, "自动翻页（秒，0=关闭）", seconds_var, 0, 3600, 1),
-            (7, "闲置退出（秒，0=关闭）", idle_exit_var, 0, 86400, 1),
-            (8, "阅读透明度（0.2-1）", opacity_var, 0.2, 1.0, 0.05),
-            (9, "离开透明度（0.2-1）", inactive_opacity_var, 0.2, 1.0, 0.05),
+            (8, "自动翻页（秒，0=关闭）", seconds_var, 0, 3600, 1),
+            (9, "闲置退出（秒，0=关闭）", idle_exit_var, 0, 86400, 1),
+            (10, "填充透明度（0.1-1）", opacity_var, 0.1, 1.0, 0.05),
+            (11, "字体透明度（0.1-1）", font_opacity_var, 0.1, 1.0, 0.05),
+            (12, "离开透明度（0.1-1）", inactive_opacity_var, 0.1, 1.0, 0.05),
         ]
         for row, label, variable, start, end, increment in input_specs:
             field_label(row, label)
             control = tk.Spinbox(form, from_=start, to=end, increment=increment, textvariable=variable)
             style_input(control); control.grid(row=row, column=1, sticky="ew", pady=7)
 
-        section(10, "隐蔽模式")
-        field_label(11, "离开时显示的网址")
+        section(13, "隐蔽模式")
+        field_label(14, "离开时显示的网址")
         url_input = tk.Entry(form, textvariable=url_var)
-        style_input(url_input); url_input.grid(row=11, column=1, columnspan=3, sticky="ew", pady=7)
-        field_label(12, "伪装文本（优先于网址）")
+        style_input(url_input); url_input.grid(row=14, column=1, columnspan=3, sticky="ew", pady=7)
+        field_label(15, "伪装文本（优先于网址）")
         disguise_input = tk.Entry(form, textvariable=disguise_var)
-        style_input(disguise_input); disguise_input.grid(row=12, column=1, columnspan=3, sticky="ew", pady=7)
-        options = tk.Frame(form, bg=UI_CARD)
-        options.grid(row=13, column=0, columnspan=4, sticky="w", pady=(8, 0))
-        for text, variable in (("智能断句", smart_var), ("字号自动匹配窗口高度", auto_height_var)):
-            tk.Checkbutton(options, text=text, variable=variable, bg=UI_CARD, fg=UI_TEXT,
-                           activebackground=UI_CARD, activeforeground=UI_TEXT, selectcolor=UI_BG,
-                           font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(0, 20))
+        style_input(disguise_input); disguise_input.grid(row=15, column=1, columnspan=3, sticky="ew", pady=7)
+        options = ctk.CTkFrame(form, fg_color="transparent")
+        options.grid(row=16, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        for text, variable in (
+            ("智能断句", smart_var),
+            ("字号自动匹配窗口高度", auto_height_var),
+            ("自动匹配下层颜色（每 1 秒）", auto_match_background_var),
+        ):
+            ctk.CTkCheckBox(options, text=text, variable=variable, fg_color=UI_ACCENT,
+                             hover_color=UI_ACCENT_DARK, border_color=UI_BORDER,
+                             text_color=UI_TEXT, font=("Microsoft YaHei UI", 11)).pack(
+                                 side="left", padx=(0, 20))
 
         def save() -> None:
             try:
                 self.settings.font_size = max(MIN_FONT_SIZE, min(MAX_FONT_SIZE, int(size_var.get())))
                 self.settings.auto_seconds = max(0, int(seconds_var.get()))
                 self.settings.idle_exit_seconds = max(0, int(idle_exit_var.get()))
-                self.settings.opacity = max(0.2, min(1.0, float(opacity_var.get())))
-                self.settings.inactive_opacity = max(0.2, min(1.0, float(inactive_opacity_var.get())))
+                self.settings.opacity = max(0.1, min(1.0, float(opacity_var.get())))
+                self.settings.font_opacity = max(0.1, min(1.0, float(font_opacity_var.get())))
+                self.settings.inactive_opacity = max(0.1, min(1.0, float(inactive_opacity_var.get())))
             except tk.TclError:
                 messagebox.showwarning(APP_NAME, "文字大小和自动翻页时间必须是数字。", parent=dialog)
                 return
             self.settings.background = bg_var.get()
             self.settings.foreground = fg_var.get()
+            self.settings.reading_theme = theme_var.get()
+            self.settings.text_padding = max(16, min(56, int(padding_var.get())))
             self.settings.url = url_var.get().strip()
             self.settings.disguise_text = disguise_var.get().strip()
             self.settings.font_family = font_var.get().strip() or "Microsoft YaHei UI"
             self.settings.smart_breaks = smart_var.get()
             self.settings.auto_height = auto_height_var.get()
+            self.settings.auto_match_background = auto_match_background_var.get()
             self.apply_style()
             self.schedule_auto()
             self.schedule_idle_exit()
+            self.schedule_background_sampling()
             self.save_settings()
             dialog.destroy()
 
@@ -1116,6 +1318,10 @@ class OneReader(tk.Tk):
             self.after_cancel(self.save_job)
         if self.stats_job:
             self.after_cancel(self.stats_job)
+        if self.background_sample_job:
+            self.after_cancel(self.background_sample_job)
+        if self.pointer_watch_job:
+            self.after_cancel(self.pointer_watch_job)
         self.save_settings()
         self.destroy()
 
