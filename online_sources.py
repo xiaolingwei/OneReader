@@ -138,17 +138,33 @@ WEATHER_CODES = {
 }
 
 
+def _decode_weather_response(data: bytes, service_name: str) -> dict[str, object]:
+    """解析天气服务响应，并为临时服务异常提供可读提示。"""
+    try:
+        payload = json.loads(data.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"{service_name}返回了无效数据，请稍后重试。") from error
+    if not isinstance(payload, dict):
+        raise ValueError(f"{service_name}返回了无法识别的数据，请稍后重试。")
+    if payload.get("error"):
+        reason = payload.get("reason")
+        raise ValueError(f"{service_name}暂时无法提供服务{f'：{reason}' if reason else '。'}")
+    return payload
+
+
 def fetch_weather(city: str) -> OnlineDocument:
     city = city.strip()
     if not city:
         raise ValueError("请输入城市名称。")
     geo_url = "https://geocoding-api.open-meteo.com/v1/search?name=" + quote(city) + "&count=1&language=zh&format=json"
     geo_data, _ = _download(geo_url)
-    result = json.loads(geo_data.decode("utf-8"))
+    result = _decode_weather_response(geo_data, "城市定位服务")
     places = result.get("results") or []
     if not places:
         raise ValueError("没有找到该城市。")
     place = places[0]
+    if not isinstance(place, dict):
+        raise ValueError("城市定位服务返回的数据不完整，请稍后重试。")
     latitude, longitude = place["latitude"], place["longitude"]
     weather_url = (
         "https://api.open-meteo.com/v1/forecast?"
@@ -157,8 +173,13 @@ def fetch_weather(city: str) -> OnlineDocument:
         "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=3"
     )
     weather_data, _ = _download(weather_url)
-    weather = json.loads(weather_data.decode("utf-8"))
-    current, daily = weather["current"], weather["daily"]
+    weather = _decode_weather_response(weather_data, "天气服务")
+    try:
+        current, daily = weather["current"], weather["daily"]
+    except KeyError as error:
+        raise ValueError("天气服务返回的数据不完整，请稍后重试。") from error
+    if not isinstance(current, dict) or not isinstance(daily, dict):
+        raise ValueError("天气服务返回的数据格式异常，请稍后重试。")
     location = " ".join(filter(None, [place.get("name"), place.get("admin1"), place.get("country")]))
     lines = [
         f"{location}｜{WEATHER_CODES.get(current['weather_code'], '未知天气')}｜{current['temperature_2m']}°C｜体感 {current['apparent_temperature']}°C",
