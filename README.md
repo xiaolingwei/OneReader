@@ -23,6 +23,23 @@ OneReader 将长文本按照阅读框的**实际像素宽度**切分为单行内
 - 准确返回上一屏；到达文末后停止，不循环播放。
 - 支持定时自动翻页和可配置的闲置自动退出。
 
+### 语音朗读
+
+- 内置三套朗读引擎，可在“显示设置 → 语音朗读”里切换：
+  - **本地神经语音（默认，完全离线）**：Kokoro-82M 模型在本机跑 ONNX 推理，音色与在线版同为晓晓、晓伊、云希、云扬等 8 个中文音色，音质自然柔和，朗读过程不联网。
+  - **在线语音**：微软在线神经音色（edge-tts），除 8 个中文音色外还有 3 个英文音色，音调可调。
+  - **系统语音**：调用 Windows 自带语音（如 Microsoft Huihui），无需安装任何东西，音质较机械。
+- 本地神经语音的模型从这里下载：在“显示设置 → 语音朗读 → 离线语音模型”里选精度后点“下载语音模型”，默认只下 标准（int8，约 92MB），也可选 高音质（fp32，约 325MB），文件保存在 `~/.onereader_models`；支持断点续传，装过一次之后朗读全程离线。
+- 逐句合成并预取下一句，句间几乎无空白；读完当前屏自动换屏翻页，可长时间连续听读。
+- 朗读当前屏时会在结尾提前合成下一屏的开头，翻页后基本立即出声（实测翻页到开口 0.00～0.01 秒）；每屏开头切成小块先读，避免开头等太久。
+- 支持暂停与继续，暂停立刻静音、继续从原位置接着播，不漏字。
+- 朗读中手动翻页或搜索跳转，会自动改读新的屏幕内容。
+- 可设置音色、语速（`-10`～`10`）、音量、音调（`-50`～`50`，仅在线语音）与翻页前停顿。
+- “试听”按钮可按面板当前设置立即试听，无需先保存。
+- 在线语音经 Windows 系统代理访问微软在线语音端点，代理可在设置中手动填写；连不上时自动切回系统语音并提示。
+- 本地模型缺失时不会静默失败：提示的同时直接打开设置面板，让你点一下就能下载。
+- 朗读到文末自动停止；切换文档、打开网页或退出时立即停止朗读。
+
 ### 本地文档
 
 | 格式 | 处理方式 |
@@ -72,7 +89,7 @@ OneReader 将长文本按照阅读框的**实际像素宽度**切分为单行内
 
 - 阅读列表、阅读历史、书签、统计和显示设置采用圆角卡片式二级界面。
 - 二级窗口内的操作按钮使用统一的字体、字号、高度和宽度；主操作、普通操作与危险操作仅以颜色区分。
-- 右键菜单按“翻页、打开内容、阅读管理、设置与窗口”分组，并会显示当前窗口置顶状态。
+- 右键菜单按“翻页、语音朗读、打开内容、阅读管理、设置与窗口”分组，并会显示当前窗口置顶状态与朗读状态。
 
 ## 快速开始
 
@@ -80,6 +97,7 @@ OneReader 将长文本按照阅读框的**实际像素宽度**切分为单行内
 
 - Windows 10/11
 - Python 3.10 或更高版本
+- 语音朗读：默认的本地神经语音需 `onnxruntime`、`kokoro-onnx`、`misaki[zh]`（已写进 requirements）并下载一次模型；系统语音用 Windows 自带音色，无需额外安装；在线语音需能访问微软在线语音端点，公司内网会自动使用 Windows 系统代理
 
 ### 安装与运行
 
@@ -104,6 +122,8 @@ python .\onereader.py
 | `Ctrl + T` | 查看阅读统计 |
 | `Ctrl + F` | 搜索当前内容 |
 | `Ctrl + B` | 添加当前位置书签 |
+| `Ctrl + R` | 开始朗读 / 暂停 / 继续 |
+| `Ctrl + Shift + R` | 停止朗读 |
 | `Ctrl + ,` | 打开显示设置 |
 | `→` / `空格` | 下一屏 |
 | `←` | 上一屏 |
@@ -152,6 +172,14 @@ python -m pip install -r .\requirements-build.txt
 python -m PyInstaller --noconfirm --clean --onefile --windowed --name OneReader .\onereader.py
 ```
 
+打包本地神经语音时需带上中文分词与注音的数据文件，否则 G2P 初始化会失败：
+
+```powershell
+python -m PyInstaller --noconfirm --clean --onefile --windowed --name OneReader --collect-data misaki --collect-data jieba .\onereader.py
+```
+
+语音模型不打进 EXE，仍放在 `~/.onereader_models`，由设置面板下载。
+
 生成文件位于 `dist\OneReader.exe`。建议将 EXE 发布到 GitHub Releases，而不是直接提交到源码目录。
 
 ## 项目结构
@@ -161,6 +189,9 @@ onereader/
 ├─ onereader.py            # 主窗口、交互、设置、进度与统计
 ├─ document_readers.py     # TXT、Markdown、HTML、EPUB 解析
 ├─ online_sources.py       # 网页正文与天气数据适配
+├─ speech.py               # Windows SAPI 离线语音朗读引擎
+├─ speech_online.py        # 微软在线神经语音引擎（edge-tts + MCI 播放）
+├─ speech_local.py         # 本地神经语音引擎（Kokoro ONNX + 模型下载）
 ├─ requirements.txt        # 运行依赖
 ├─ requirements-build.txt  # EXE 打包依赖
 └─ README.md
@@ -171,6 +202,9 @@ onereader/
 - Python
 - Tkinter / ttk（主阅读框与原生交互）
 - CustomTkinter（二级窗口、设置与资料管理界面）
+- Windows SAPI5 语音（pywin32，离线朗读）
+- 微软在线神经语音（edge-tts + MCI 播放）
+- Kokoro-82M 中文神经语音（kokoro-onnx + onnxruntime + misaki[zh]，本地离线推理）
 - EbookLib
 - Open-Meteo
 - PyInstaller
