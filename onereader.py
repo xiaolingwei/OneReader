@@ -18,12 +18,6 @@ import customtkinter as ctk
 
 from online_sources import OnlineDocument, fetch_article, fetch_weather
 from document_readers import read_encoded_text, read_local_document
-from speech import SpeechEngine, SpeechError, available_voices, prepare_speech_text
-from speech_online import CHINESE_VOICES, OnlineSpeechEngine, system_proxy
-from speech_local import (
-    DEFAULT_VARIANT, MODEL_DIR, MODEL_VARIANTS, VOICES as LOCAL_VOICES,
-    LocalSpeechEngine, download_models, installed_variant, models_ready,
-)
 
 APP_NAME = ""
 SETTINGS_FILE = Path.home() / ".onereader_settings.json"
@@ -35,7 +29,6 @@ MIN_WINDOW_WIDTH = 180
 MIN_WINDOW_HEIGHT = 30
 SAVE_DELAY_MS = 800
 BACKGROUND_SAMPLE_INTERVAL_MS = 1_000
-SPEECH_WATCH_INTERVAL_MS = 100
 UI_BG = "#f5f7fa"
 UI_CARD = "#ffffff"
 UI_CARD_HOVER = "#e5e7eb"
@@ -52,11 +45,6 @@ UI_SURFACE_MUTED = "#f8fafc"
 UI_BUTTON_FONT = ("Microsoft YaHei UI", 12, "bold")
 UI_BUTTON_HEIGHT = 40
 UI_BUTTON_WIDTH = 136
-SPEECH_DEFAULT_VOICE = "跟随系统"
-SPEECH_ENGINE_SYSTEM = "系统语音（离线）"
-SPEECH_ENGINE_ONLINE = "在线语音（女声晓晓等 · 神经音色）"
-SPEECH_ENGINE_LOCAL = "本地神经语音（离线 · 需下载模型）"
-SPEECH_ENGINES = (SPEECH_ENGINE_LOCAL, SPEECH_ENGINE_ONLINE, SPEECH_ENGINE_SYSTEM)
 READING_THEMES = {
     "自定义": None,
     "云雾浅色": ("#f8fafc", "#1e293b"),
@@ -98,15 +86,6 @@ class Settings:
     reading_list: list[dict[str, object]] | None = None
     reading_history: list[dict[str, object]] | None = None
     reading_stats: dict[str, dict[str, float | int]] | None = None
-    speech_voice: str = ""
-    speech_rate: int = 2
-    speech_volume: int = 100
-    speech_page_gap_ms: int = 200
-    speech_auto_page: bool = True
-    speech_engine: str = SPEECH_ENGINE_LOCAL
-    speech_pitch: int = 0
-    speech_proxy: str = ""
-    speech_variant: str = DEFAULT_VARIANT
 
 
 class OneReader(tk.Tk):
@@ -135,15 +114,6 @@ class OneReader(tk.Tk):
         self.stats_screen_counted = False
         self.current_screen_end = 0
         self.window_width = 900
-        self.speaker: SpeechEngine | None = None
-        self.speech_active = False
-        self.speech_paused = False
-        self.speech_continuous = self.settings.speech_auto_page
-        self.speech_gap_job: str | None = None
-        self.speech_watch_job: str | None = None
-        self.speech_seen = 0
-        self.speech_error_reported: str | None = None
-        self.model_download: dict[str, object] | None = None
         self.settings.file_progress = self.settings.file_progress or {}
         self.settings.bookmarks = self.settings.bookmarks or {}
         self.settings.online_progress = self.settings.online_progress or {}
@@ -171,7 +141,6 @@ class OneReader(tk.Tk):
         self.schedule_stats_tick()
         self.schedule_background_sampling()
         self.schedule_pointer_watch()
-        self.schedule_speech_watch()
 
     def build_ui(self) -> None:
         self.container = tk.Frame(self, bd=0, highlightthickness=0)
@@ -205,12 +174,6 @@ class OneReader(tk.Tk):
         menu.add_command(label="下一屏", command=self.next_item, accelerator="→ / 空格")
         menu.add_command(label="上一屏", command=self.previous_item, accelerator="←")
         menu.add_separator()
-        menu.add_command(label="朗读 / 暂停", command=self.toggle_speech, accelerator="Ctrl+R")
-        self.speech_menu_index = menu.index("end")
-        menu.add_command(label="连续朗读（自动翻页）", command=self.toggle_continuous_speech)
-        self.speech_continuous_menu_index = menu.index("end")
-        menu.add_command(label="停止朗读", command=self.stop_speech, accelerator="Ctrl+Shift+R")
-        menu.add_separator()
         menu.add_command(label="打开文档…", command=self.open_txt, accelerator="Ctrl+O")
         menu.add_command(label="打开网页正文…", command=self.open_web_article, accelerator="Ctrl+U")
         menu.add_command(label="查看天气…", command=self.open_weather, accelerator="Ctrl+W")
@@ -240,9 +203,6 @@ class OneReader(tk.Tk):
         self.bind("<Control-comma>", lambda _event: self.show_settings())
         self.bind("<Control-f>", lambda _event: self.search_text())
         self.bind("<Control-b>", lambda _event: self.add_bookmark())
-        self.bind("<Control-r>", lambda _event: self.toggle_speech())
-        self.bind("<Control-R>", lambda _event: self.stop_speech())
-        self.bind("<Control-Shift-R>", lambda _event: self.stop_speech())
         self.bind("<Control-Alt-h>", lambda _event: self.toggle_hidden())
         self.bind("<Left>", lambda _event: self.previous_item())
         self.bind("<Right>", lambda _event: self.next_item())
@@ -534,7 +494,6 @@ class OneReader(tk.Tk):
         if not content:
             messagebox.showinfo(APP_NAME, "该文件中没有可显示的文字。")
             return
-        self.stop_speech()
         self.content, self.source_path = content, path
         self.online_source = ""
         self.online_title = ""
@@ -576,7 +535,6 @@ class OneReader(tk.Tk):
         messagebox.showerror("在线内容", f"载入失败：{detail}", parent=self)
 
     def show_online_document(self, document: OnlineDocument) -> None:
-        self.stop_speech()
         self.content = re.sub(r"\s+", " ", document.text).strip()
         self.online_source = document.source
         self.online_title = document.title
@@ -667,8 +625,7 @@ class OneReader(tk.Tk):
                 self.geometry(f"{self.window_width}x{height}")
 
     def next_item(self) -> None:
-        if self.advance(manual=True):
-            self.refresh_speech()
+        self.advance(manual=True)
 
     def advance(self, manual: bool) -> bool:
         old_position = self.position
@@ -691,7 +648,6 @@ class OneReader(tk.Tk):
             self.show_item()
             self.queue_save()
             self.schedule_idle_exit()
-            self.refresh_speech()
             return
         if self.position == 0:
             self.schedule_idle_exit()
@@ -704,7 +660,6 @@ class OneReader(tk.Tk):
         self.show_item()
         self.queue_save()
         self.schedule_idle_exit()
-        self.refresh_speech()
 
     def current_end(self) -> int:
         available = max(60, self.text.winfo_width() - self.settings.text_padding * 2 + 8)
@@ -721,247 +676,6 @@ class OneReader(tk.Tk):
             if candidates and candidates[-1] >= max(1, int(len(segment) * 0.65)):
                 end = start + candidates[-1]
         return end
-
-    # ---------- 语音朗读 ----------
-    def speech_engine(self) -> SpeechEngine | OnlineSpeechEngine:
-        if self.speaker is None:
-            self.speaker = self.create_speech_engine()
-        return self.speaker
-
-    def create_speech_engine(self) -> SpeechEngine | OnlineSpeechEngine | LocalSpeechEngine:
-        if self.settings.speech_engine == SPEECH_ENGINE_LOCAL:
-            return LocalSpeechEngine(self.settings.speech_variant)
-        if self.settings.speech_engine == SPEECH_ENGINE_ONLINE:
-            return OnlineSpeechEngine()
-        return SpeechEngine()
-
-    def set_speech_engine(self, name: str) -> None:
-        """切换朗读引擎，并释放旧引擎的线程与临时文件。"""
-        if name == self.settings.speech_engine:
-            return
-        self.reset_speech_engine()
-        self.settings.speech_engine = name
-
-    def reset_speech_engine(self) -> None:
-        """丢弃当前引擎实例，下次朗读时按设置重建（例如模型刚下载完成）。"""
-        self.stop_speech()
-        if self.speaker is not None:
-            self.speaker.shutdown()
-            self.speaker = None
-
-    def apply_speech_settings(self) -> None:
-        """把设置中的引擎参数同步到朗读引擎。"""
-        self.speech_engine().configure(
-            self.settings.speech_voice, self.settings.speech_rate, self.settings.speech_volume,
-            self.settings.speech_pitch, self.settings.speech_proxy,
-        )
-
-    def screen_speech_text(self) -> str:
-        end = self.current_screen_end if self.current_screen_end > self.position else self.current_end()
-        return prepare_speech_text(self.content[self.position:end])
-
-    def next_screen_text(self) -> str:
-        """按当前排版算出下一屏可见文字，供朗读预合成用。"""
-        if not self.content or self.current_screen_end <= self.position:
-            return ""
-        start = self.current_screen_end
-        if start >= len(self.content):
-            return ""
-        available = max(60, self.text.winfo_width() - self.settings.text_padding * 2 + 8)
-        return self.content[start:self.fit_end(start, available)]
-
-    def speak_screen(self) -> None:
-        """朗读当前屏幕文字，读完由 watch_speech 决定是否自动翻页。"""
-        if not self.speech_active:
-            return
-        text = self.screen_speech_text()
-        if not text:
-            # 当前屏只有符号等不可读内容时，连续模式下直接跳屏。
-            if self.speech_continuous and self.advance(manual=False):
-                self.cancel_speech_gap()
-                self.speech_gap_job = self.after(SPEECH_WATCH_INTERVAL_MS, self.speak_screen)
-            else:
-                self.stop_speech()
-            return
-        try:
-            self.speech_engine().speak(text)
-        except SpeechError as error:
-            self.handle_speech_error(str(error))
-            return
-        if self.speech_continuous:
-            # 朗读本屏期间预合成下一屏首块，翻页后即可直接出声。
-            upcoming = self.next_screen_text()
-            if upcoming:
-                preload = getattr(self.speaker, "preload", None)
-                if callable(preload):
-                    preload(upcoming)
-
-    def schedule_speech_watch(self) -> None:
-        """轮询朗读完成计数：工作线程不直接触碰 Tk，避免跨线程调用失败。"""
-        if self.speech_watch_job:
-            self.after_cancel(self.speech_watch_job)
-        self.speech_watch_job = self.after(SPEECH_WATCH_INTERVAL_MS, self.watch_speech)
-
-    def watch_speech(self) -> None:
-        self.speech_watch_job = None
-        speaker = self.speaker
-        if speaker is not None and self.speech_active:
-            error = speaker.error
-            if error and error != self.speech_error_reported:
-                self.speech_error_reported = error
-                self.handle_speech_error(error)
-            else:
-                finished = speaker.poll_finished()
-                if finished != self.speech_seen:
-                    self.speech_seen = finished
-                    self.after_speech_page()
-        self.schedule_speech_watch()
-
-    def handle_speech_error(self, message: str) -> None:
-        """朗读引擎不可用时提示一次，并尽量给出可直接执行的下一步。"""
-        engine_name = self.settings.speech_engine
-        self.stop_speech()
-        if engine_name == SPEECH_ENGINE_LOCAL and not models_ready():
-            # 缺模型时直接把设置面板打开，让用户点“下载语音模型”。
-            messagebox.showwarning("语音朗读", message, parent=self)
-            self.show_settings()
-            return
-        if engine_name != SPEECH_ENGINE_ONLINE or not self.content:
-            messagebox.showerror("语音朗读", message, parent=self)
-            return
-        self.set_speech_engine(SPEECH_ENGINE_SYSTEM)
-        self.settings.speech_voice = ""
-        self.queue_save()
-        messagebox.showwarning(
-            "语音朗读",
-            f"{message}\n\n已切回系统语音（{SPEECH_ENGINE_SYSTEM}），可在显示设置里改回在线语音。",
-            parent=self,
-        )
-        self.start_speech()
-
-    def after_speech_page(self) -> None:
-        if not self.speech_active or self.speech_paused:
-            return
-        self.schedule_idle_exit()
-        if not self.speech_continuous or not self.advance(manual=False):
-            self.stop_speech()
-            return
-        gap = max(0, self.settings.speech_page_gap_ms)
-        if gap:
-            self.cancel_speech_gap()
-            self.speech_gap_job = self.after(gap, self.speak_screen)
-        else:
-            self.speak_screen()
-
-    def start_speech(self, continuous: bool | None = None) -> None:
-        if not self.content:
-            return
-        if continuous is None:
-            continuous = self.settings.speech_auto_page
-        try:
-            self.apply_speech_settings()
-        except SpeechError as error:
-            messagebox.showerror("语音朗读", str(error), parent=self)
-            return
-        self.cancel_speech_gap()
-        self.speech_seen = self.speech_engine().poll_finished()
-        self.speech_error_reported = None
-        self.speech_active = True
-        self.speech_paused = False
-        self.speech_continuous = continuous
-        self.speak_screen()
-
-    def toggle_speech(self) -> None:
-        """Ctrl+R：未朗读时开始，朗读中暂停，暂停中继续。"""
-        if not self.speech_active:
-            self.start_speech()
-            return
-        if self.speech_paused:
-            self.speech_paused = False
-            self.speech_engine().resume()
-            if not self.speech_engine().busy:
-                self.speak_screen()
-            return
-        self.speech_paused = True
-        self.cancel_speech_gap()
-        self.speech_engine().pause()
-
-    def stop_speech(self) -> None:
-        self.cancel_speech_gap()
-        self.speech_active = False
-        self.speech_paused = False
-        self.speech_continuous = self.settings.speech_auto_page
-        if self.speaker is not None:
-            self.speaker.stop()
-
-    def cancel_speech_gap(self) -> None:
-        if self.speech_gap_job:
-            self.after_cancel(self.speech_gap_job)
-            self.speech_gap_job = None
-
-    def refresh_speech(self) -> None:
-        """手动翻屏或跳转后，让朗读跟随当前屏幕内容。"""
-        if not self.speech_active:
-            return
-        self.cancel_speech_gap()
-        self.speech_paused = False
-        self.speak_screen()
-
-    def toggle_continuous_speech(self) -> None:
-        self.speech_continuous = not self.speech_continuous
-        self.settings.speech_auto_page = self.speech_continuous
-        self.queue_save()
-        if self.speech_continuous and not self.speech_active:
-            self.start_speech(continuous=True)
-        elif self.speech_active:
-            self.refresh_speech()
-
-    def preview_speech(self, dialog: tk.Misc | None = None) -> None:
-        """试听当前音色与语速，不进入连续朗读状态。"""
-        if self.speech_active:
-            self.stop_speech()
-        try:
-            self.apply_speech_settings()
-            engine = self.speech_engine()
-            engine.stop()
-            engine.speak("这是一段试听文字，用来确认音色、语速与音调是否合适。")
-        except SpeechError as error:
-            messagebox.showerror("语音朗读", str(error), parent=dialog or self)
-
-    # ---------- 离线语音模型 ----------
-    def speech_models_state(self) -> str:
-        if self.model_download:
-            state = self.model_download
-            if not state["finished"]:
-                total = state["total"] or 0
-                percent = round(state["done"] * 100 / total) if total else 0
-                return f"正在下载 {state['file']}：{percent}%"
-            if state["error"]:
-                return f"下载失败：{state['error']}"
-        variant = installed_variant(self.settings.speech_variant)
-        if variant is None:
-            return f"尚未下载离线模型（将保存到 {MODEL_DIR}）"
-        return f"已安装离线模型：{variant}"
-
-    def start_model_download(self, variant: str) -> None:
-        """后台下载离线语音模型，进度写入 self.model_download 供界面轮询。"""
-        if self.model_download and not self.model_download["finished"]:
-            return
-        state: dict[str, object] = {"file": "", "done": 0, "total": 0, "error": "", "finished": False}
-        self.model_download = state
-
-        def progress(name: str, done: int, total: int) -> None:
-            state["file"], state["done"], state["total"] = name, done, total
-
-        def worker() -> None:
-            try:
-                download_models(variant, progress)
-            except SpeechError as error:
-                state["error"] = str(error)
-            finally:
-                state["finished"] = True
-
-        threading.Thread(target=worker, daemon=True, name="onereader-model-download").start()
 
     def queue_url_display(self, _event: tk.Event | None = None) -> None:
         if self.pointer_check_job:
@@ -1078,7 +792,6 @@ class OneReader(tk.Tk):
         self.show_item()
         self.queue_save()
         self.schedule_idle_exit()
-        self.refresh_speech()
 
     def add_bookmark(self) -> None:
         if not self.source_path:
@@ -1326,7 +1039,6 @@ class OneReader(tk.Tk):
 
     def open_library_item(self, item: dict[str, object]) -> None:
         source, kind = str(item.get("source", "")), str(item.get("kind", ""))
-        self.stop_speech()
         if kind in {"txt", "markdown", "html", "epub"}:
             path = Path(source)
             try:
@@ -1414,21 +1126,6 @@ class OneReader(tk.Tk):
             self.topmost_menu_index,
             label="✓ 窗口置顶" if self.settings.always_on_top else "窗口置顶",
         )
-        if not self.speech_active:
-            speech_label = "朗读当前屏"
-        elif self.speech_paused:
-            speech_label = "继续朗读"
-        else:
-            speech_label = "暂停朗读"
-        self.menu.entryconfigure(self.speech_menu_index, label=speech_label)
-        self.menu.entryconfigure(
-            self.speech_menu_index + 1,
-            label="✓ 连续朗读（自动翻页）" if self.speech_continuous else "连续朗读（自动翻页）",
-        )
-        self.menu.entryconfigure(
-            self.speech_menu_index + 2,
-            state="normal" if self.speech_active else "disabled",
-        )
 
     def schedule_auto(self) -> None:
         if self.auto_job:
@@ -1447,24 +1144,25 @@ class OneReader(tk.Tk):
 
     def auto_advance(self) -> None:
         self.auto_job = None
-        if self.speech_active:
-            # 朗读中由语音节奏驱动翻页，避免定时器与朗读互相抢屏。
-            self.schedule_auto()
-            return
         if self.advance(manual=False):
             self.schedule_auto()
 
     def show_settings(self) -> None:
-        dialog_height = min(1000, max(820, self.winfo_screenheight() - 80))
+        # 语音朗读分组已移除，内容变短，窗口按内容与屏幕高度取最小值并居中，避免面板掉到屏幕外。
+        screen_w, screen_h = self.winfo_screenwidth(), self.winfo_screenheight()
+        dialog_width = min(980, screen_w - 80)
+        dialog_height = min(920, max(700, screen_h - 100))
+        dialog_x = max(0, (screen_w - dialog_width) // 2)
+        dialog_y = max(0, (screen_h - dialog_height) // 2)
         dialog, body = self.modern_dialog(
-            "显示设置", "调整阅读外观、自动行为、语音朗读与隐蔽模式",
-            f"980x{dialog_height}", modal=True
+            "显示设置", "调整阅读外观、自动行为与隐蔽模式",
+            f"{dialog_width}x{dialog_height}+{dialog_x}+{dialog_y}", modal=True
         )
-        dialog.minsize(900, 780)
+        dialog.minsize(900, 700)
         dialog.resizable(True, True)
         buttons = ctk.CTkFrame(body, fg_color="transparent")
         buttons.pack(fill="x", side="bottom", padx=18, pady=18)
-        # 语音朗读等分组较长，表单放进可滚动区域，避免小屏或窄窗被裁掉。
+        # 分组较多，表单放进可滚动区域，避免小屏或窄窗被裁掉。
         shell = tk.Frame(body, bg=UI_DIALOG_BG, highlightthickness=0)
         shell.pack(fill="both", expand=True, side="top", padx=18, pady=(18, 0))
         canvas = tk.Canvas(shell, bg=UI_DIALOG_BG, highlightthickness=0)
@@ -1509,55 +1207,6 @@ class OneReader(tk.Tk):
         smart_var = tk.BooleanVar(value=self.settings.smart_breaks)
         auto_height_var = tk.BooleanVar(value=self.settings.auto_height)
         auto_match_background_var = tk.BooleanVar(value=self.settings.auto_match_background)
-        speech_auto_page_var = tk.BooleanVar(value=self.settings.speech_auto_page)
-        engine_var = tk.StringVar(value=self.settings.speech_engine)
-        system_voices = available_voices()
-        speech_rate_var = tk.IntVar(value=self.settings.speech_rate)
-        speech_volume_var = tk.IntVar(value=self.settings.speech_volume)
-        speech_pitch_var = tk.IntVar(value=self.settings.speech_pitch)
-        speech_gap_var = tk.IntVar(value=self.settings.speech_page_gap_ms)
-        proxy_var = tk.StringVar(value=self.settings.speech_proxy)
-        voice_var = tk.StringVar()
-
-        def voice_options(engine: str) -> list[str]:
-            if engine == SPEECH_ENGINE_LOCAL:
-                return list(LOCAL_VOICES)
-            if engine == SPEECH_ENGINE_ONLINE:
-                return list(CHINESE_VOICES)
-            return [SPEECH_DEFAULT_VOICE, *system_voices]
-
-        def current_voice() -> str:
-            """取面板上要保存的音色，跟随系统默认时存为空串。"""
-            return "" if voice_var.get() == SPEECH_DEFAULT_VOICE else voice_var.get()
-
-        saved_options = voice_options(self.settings.speech_engine)
-        voice_var.set(self.settings.speech_voice if self.settings.speech_voice in saved_options
-                      else saved_options[0])
-
-        def apply_engine() -> None:
-            """切换引擎后音色列表随之更换，并回到该引擎的默认音色。"""
-            options = voice_options(engine_var.get())
-            voice_input.configure(values=options)
-            voice_var.set(options[0])
-
-        def preview() -> None:
-            """按面板当前设置试听，无需先点保存。"""
-            try:
-                rate = max(-10, min(10, int(speech_rate_var.get())))
-                volume = max(0, min(100, int(speech_volume_var.get())))
-                pitch = max(-50, min(50, int(speech_pitch_var.get())))
-                gap = max(0, min(5000, int(speech_gap_var.get())))
-            except tk.TclError:
-                messagebox.showwarning(APP_NAME, "语速、音量、音调与停顿必须是数字。", parent=dialog)
-                return
-            self.set_speech_engine(engine_var.get())
-            self.settings.speech_voice = current_voice()
-            self.settings.speech_rate = rate
-            self.settings.speech_volume = volume
-            self.settings.speech_pitch = pitch
-            self.settings.speech_page_gap_ms = gap
-            self.settings.speech_proxy = proxy_var.get().strip()
-            self.preview_speech(dialog)
 
         def field_label(row: int, text: str) -> None:
             tk.Label(form, text=text, bg=UI_SURFACE_MUTED, fg=UI_TEXT, anchor="w",
@@ -1666,87 +1315,6 @@ class OneReader(tk.Tk):
                              text_color=UI_TEXT, font=("Microsoft YaHei UI", 11)).pack(
                                  side="left", padx=(0, 20))
 
-        section(17, "语音朗读")
-        field_label(18, "朗读引擎")
-        engine_input = ctk.CTkOptionMenu(
-            form, variable=engine_var, values=list(SPEECH_ENGINES),
-            command=lambda _value: apply_engine(),
-            fg_color=UI_ACCENT, button_color=UI_ACCENT_DARK, button_hover_color="#075985",
-            text_color=UI_ON_ACCENT, height=38, font=("Microsoft YaHei UI", 12),
-        )
-        engine_input.grid(row=18, column=1, columnspan=3, sticky="ew", pady=7)
-        field_label(19, "朗读音色")
-        voice_input = ctk.CTkOptionMenu(
-            form, variable=voice_var, values=voice_options(engine_var.get()),
-            fg_color=UI_ACCENT, button_color=UI_ACCENT_DARK, button_hover_color="#075985",
-            text_color=UI_ON_ACCENT, height=38, font=("Microsoft YaHei UI", 12),
-        )
-        voice_input.grid(row=19, column=1, columnspan=2, sticky="ew", pady=7)
-        self.modern_button(form, "试听", lambda: preview()).grid(row=19, column=3, padx=(10, 0), pady=7)
-
-        def numeric_row(row: int, column: int, title: str, variable: tk.IntVar,
-                        start: int, end: int, increment: int) -> None:
-            """同一行并排放两组参数，避免设置窗口过高。"""
-            tk.Label(form, text=title, bg=UI_SURFACE_MUTED, fg=UI_TEXT, anchor="w",
-                     font=("Microsoft YaHei UI", 11)).grid(row=row, column=column, sticky="w",
-                                                          pady=7, padx=(0 if column == 0 else 14, 10))
-            control = tk.Spinbox(form, from_=start, to=end, increment=increment, textvariable=variable, width=8)
-            style_input(control); control.grid(row=row, column=column + 1, sticky="w", pady=7)
-
-        numeric_row(20, 0, "语速（-10 至 10）", speech_rate_var, -10, 10, 1)
-        numeric_row(20, 2, "音量（0 至 100）", speech_volume_var, 0, 100, 5)
-        numeric_row(21, 0, "音调（-50 至 50）", speech_pitch_var, -50, 50, 5)
-        numeric_row(21, 2, "翻页前停顿（毫秒）", speech_gap_var, 0, 5000, 100)
-        field_label(22, "在线语音代理")
-        proxy_input = tk.Entry(form, textvariable=proxy_var)
-        style_input(proxy_input); proxy_input.grid(row=22, column=1, columnspan=3, sticky="ew", pady=7)
-        tk.Label(form, text=f"音调与代理仅在线语音使用；代理留空则自动使用系统代理（当前识别为 {system_proxy() or '未设置'}）",
-                 bg=UI_SURFACE_MUTED, fg=UI_MUTED, anchor="w",
-                 font=("Microsoft YaHei UI", 9)).grid(row=23, column=1, columnspan=3, sticky="w")
-        speech_options = ctk.CTkFrame(form, fg_color="transparent")
-        speech_options.grid(row=24, column=0, columnspan=4, sticky="w", pady=(8, 0))
-        ctk.CTkCheckBox(speech_options, text="连续朗读（读完自动翻页）", variable=speech_auto_page_var,
-                        fg_color=UI_ACCENT, hover_color=UI_ACCENT_DARK, border_color=UI_BORDER,
-                        text_color=UI_TEXT, font=("Microsoft YaHei UI", 11)).pack(side="left")
-
-        section(25, "离线语音模型")
-        field_label(26, "模型精度")
-        variant_var = tk.StringVar(value=self.settings.speech_variant
-                                   if self.settings.speech_variant in MODEL_VARIANTS else DEFAULT_VARIANT)
-        variant_input = ctk.CTkOptionMenu(
-            form, variable=variant_var, values=list(MODEL_VARIANTS),
-            fg_color=UI_ACCENT, button_color=UI_ACCENT_DARK, button_hover_color="#075985",
-            text_color=UI_ON_ACCENT, height=38, font=("Microsoft YaHei UI", 12),
-        )
-        variant_input.grid(row=26, column=1, columnspan=3, sticky="ew", pady=7)
-        model_status_var = tk.StringVar(value=self.speech_models_state())
-        tk.Label(form, textvariable=model_status_var, bg=UI_SURFACE_MUTED, fg=UI_MUTED, anchor="w",
-                 wraplength=520, justify="left",
-                 font=("Microsoft YaHei UI", 9)).grid(row=27, column=0, columnspan=3, sticky="w")
-        download_button = self.modern_button(form, "下载语音模型", lambda: start_download())
-        download_button.grid(row=27, column=3, padx=(10, 0), pady=6)
-
-        def poll_download() -> None:
-            model_status_var.set(self.speech_models_state())
-            state = self.model_download
-            if state is not None and state["finished"]:
-                self.model_download = None
-                download_button.configure(state="normal")
-                if not state["error"]:
-                    # 新模型立即生效：丢弃旧引擎实例，下次朗读重建。
-                    self.reset_speech_engine()
-                    model_status_var.set(self.speech_models_state())
-                return
-            if dialog.winfo_exists():
-                dialog.after(500, poll_download)
-
-        def start_download() -> None:
-            self.settings.speech_variant = variant_var.get()
-            self.start_model_download(variant_var.get())
-            download_button.configure(state="disabled")
-            model_status_var.set(self.speech_models_state())
-            dialog.after(200, poll_download)
-
         def save() -> None:
             try:
                 self.settings.font_size = max(MIN_FONT_SIZE, min(MAX_FONT_SIZE, int(size_var.get())))
@@ -1755,12 +1323,8 @@ class OneReader(tk.Tk):
                 self.settings.opacity = max(0.1, min(1.0, float(opacity_var.get())))
                 self.settings.font_opacity = max(0.1, min(1.0, float(font_opacity_var.get())))
                 self.settings.inactive_opacity = max(0.1, min(1.0, float(inactive_opacity_var.get())))
-                self.settings.speech_rate = max(-10, min(10, int(speech_rate_var.get())))
-                self.settings.speech_volume = max(0, min(100, int(speech_volume_var.get())))
-                self.settings.speech_pitch = max(-50, min(50, int(speech_pitch_var.get())))
-                self.settings.speech_page_gap_ms = max(0, min(5000, int(speech_gap_var.get())))
             except tk.TclError:
-                messagebox.showwarning(APP_NAME, "文字大小、自动翻页时间与语音参数必须是数字。", parent=dialog)
+                messagebox.showwarning(APP_NAME, "文字大小与自动翻页时间必须是数字。", parent=dialog)
                 return
             self.settings.background = bg_var.get()
             self.settings.foreground = fg_var.get()
@@ -1772,26 +1336,10 @@ class OneReader(tk.Tk):
             self.settings.smart_breaks = smart_var.get()
             self.settings.auto_height = auto_height_var.get()
             self.settings.auto_match_background = auto_match_background_var.get()
-            self.settings.speech_voice = current_voice()
-            self.settings.speech_proxy = proxy_var.get().strip()
-            self.settings.speech_auto_page = speech_auto_page_var.get()
-            if variant_var.get() != self.settings.speech_variant:
-                # 换了模型精度要丢掉已加载的旧模型。
-                self.settings.speech_variant = variant_var.get()
-                self.reset_speech_engine()
-            self.set_speech_engine(engine_var.get())
-            if self.speaker is not None:
-                self.speaker.configure(
-                    self.settings.speech_voice, self.settings.speech_rate, self.settings.speech_volume,
-                    self.settings.speech_pitch, self.settings.speech_proxy,
-                )
             self.apply_style()
             self.schedule_auto()
             self.schedule_idle_exit()
             self.schedule_background_sampling()
-            if self.speech_active:
-                self.speech_continuous = self.settings.speech_auto_page
-                self.refresh_speech()
             self.save_settings()
             dialog.destroy()
 
@@ -1807,12 +1355,6 @@ class OneReader(tk.Tk):
             self.after_cancel(self.background_sample_job)
         if self.pointer_watch_job:
             self.after_cancel(self.pointer_watch_job)
-        if self.speech_watch_job:
-            self.after_cancel(self.speech_watch_job)
-        self.cancel_speech_gap()
-        if self.speaker is not None:
-            self.speaker.shutdown()
-            self.speaker = None
         self.save_settings()
         self.destroy()
 
