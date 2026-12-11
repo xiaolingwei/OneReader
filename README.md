@@ -85,7 +85,7 @@ OneReader 将长文本按照阅读框的**实际像素宽度**切分为单行内
 ### 安装与运行
 
 ```powershell
-git clone <你的 GitHub 仓库地址>
+git clone https://github.com/xiaolingwei/OneReader.git
 cd onereader
 python -m pip install -r .\requirements.txt
 python .\onereader.py
