@@ -1,10 +1,10 @@
 # OneReader 项目规则
 
-Windows 单行阅读器（Tkinter + CustomTkinter，Python 3.10+）。单包扁平结构，没有 tests/ 目录，当前没有 git 仓库。
+Windows 单行阅读器（Tkinter + CustomTkinter，Python 3.10+）。单包扁平结构，没有 tests/ 目录；仓库在 GitHub（xiaolingwei/OneReader，默认分支 main），本机装着 gh CLI（`D:\apps\gh\bin\gh.exe`，已登录 xiaolingwei），推送走企业代理。
 
 ## 环境
 
-- 本机 Python 3.14.2，依赖齐全：`cd /d d:\my_code\onereader && py -3.14 onereader.py`。
+- 本机 Python 3.14.2，依赖齐全（certifi / truststore / EbookLib / customtkinter）：`cd /d d:\my_code\onereader && py -3.14 onereader.py`。
 - Hermes 的 bash 里 `python` 指向 3.11 venv（没有 customtkinter），不要用它验证。
 - 依赖变更同步 `requirements.txt`（运行）与 `requirements-build.txt`（打包）。
 - 企业网络下载走 `truststore`，不要因为 urllib 报证书错误就判定网络不通。
@@ -12,7 +12,7 @@ Windows 单行阅读器（Tkinter + CustomTkinter，Python 3.10+）。单包扁�
 ## 改动纪律
 
 - 最小改动，只碰与需求相关的代码；`onereader.py` 用精确替换，不整文件重写。
-- 没有版本库，改前先备份（`cp onereader.py onereader.py.bak`）或先与用户确认是否 init git。
+- 改前 `git status` 确认工作区干净；一次提交只含与当前需求相关的改动，别手工复制 `.bak`（已被 `.gitignore` 忽略）。
 - 提交前至少 `py -3.14 -m py_compile onereader.py document_readers.py online_sources.py`。
 
 ## 结构
